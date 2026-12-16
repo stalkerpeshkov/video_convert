@@ -31,7 +31,7 @@
 
 Скачайте FFmpeg (если попросит при первом запуске):
 
-Перейдите на [официальный сайт FFmpeg](https://github.com/BtbN/FFmpeg-Builds/releases)
+Перейдите на [Сборки FFmpeg для Windows (BtbN)](https://github.com/BtbN/FFmpeg-Builds/releases)
 
 Скачайте ffmpeg-master-latest-win64-gpl.zip
 
