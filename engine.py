@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Thread
 
-VERSION = "3.0.4"
+VERSION = "3.0.5"
 APP_NAME = f"Конвертер для работяг {VERSION}"
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 OPTIONS = dict(stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
@@ -206,7 +206,15 @@ def convert(src, folder, cfg, stop, report):
             except MediaError as exc:
                 reason = str(exc).lower()
                 gpu_issue = any(x in reason for x in ("nvenc","cuda","nvidia","no capable devices"))
-                if codec == "h264_nvenc" and elapsed == 0 and gpu_issue and "no space left" not in reason:
+                # out_time_us may advance on audio before the first video packet.
+                init_failed = any(message in reason for message in (
+                    "could not open encoder before eof",
+                    "error while opening encoder",
+                    "cannot load nvcuda",
+                    "no capable devices found",
+                ))
+                if (codec == "h264_nvenc" and gpu_issue and
+                        (elapsed == 0 or init_failed) and "no space left" not in reason):
                     gpu_error = str(exc)
                     report("NVENC недоступен", None, "Переход на CPU")
                     continue

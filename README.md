@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Конвертер для работяг</h1>
 <p align="center"><strong>Перетащите записи в окно. Получите MP4 рядом с оригиналами.</strong></p>
-<p align="center">Windows x64 · 3.0.4 · H.264 + AAC · NVIDIA NVENC и CPU</p>
+<p align="center">Windows x64 · 3.0.5 · H.264 + AAC · NVIDIA NVENC и CPU</p>
 <p align="center">
   <a href="docs/BUILD.md">Собрать EXE</a> ·
   <a href="CHANGELOG.md">История версий</a> ·

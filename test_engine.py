@@ -93,6 +93,12 @@ class RetryTests(unittest.TestCase):
         calls=[]
         def fake(args,stop,cb):
             calls.append(args[args.index("-c:v")+1])
+            if mode in ("audio_first", "disk") and len(calls)==1:
+                cb(0.128)
+                error = "[h264_nvenc] Could not open encoder before EOF"
+                if mode=="disk":
+                    error += " No space left on device"
+                raise MediaError(error)
             if mode=="late":
                 cb(12)
             if mode!="invalid":
@@ -105,6 +111,12 @@ class RetryTests(unittest.TestCase):
                 self.assertIn("2510000",str(err.exception))
             self.assertFalse(list(Path(tmp).iterdir()))
         return calls
+
+    def test_nvenc_open_failure_after_audio_progress(self):
+        self.assertEqual(self.simulate("audio_first"),["h264_nvenc","libx264"])
+
+    def test_disk_error_never_retries(self):
+        self.assertEqual(self.simulate("disk"),["h264_nvenc"])
 
     def test_validation_no_retry(self):
         self.assertEqual(self.simulate("invalid"),["h264_nvenc"])
