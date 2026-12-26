@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+ffmpeg/
+converted/
+*.exe
+*.mp4
+*.mov
+*.mkv
+converter_settings.json
+.vscode/
+.idea/

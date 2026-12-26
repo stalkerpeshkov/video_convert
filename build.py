@@ -1,91 +1,44 @@
-import subprocess
 import os
+import sys
 import shutil
+import tempfile
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from engine import VERSION, APP_NAME
 
-def build_exe():
-    print("=" * 60)
-    print("          Сборка VideoConverter v2.0")
-    print("=" * 60)
-    
-    # Проверяем наличие необходимых файлов
-    print("\n🔍 Проверяю наличие файлов...")
-    
-    required_files = ["video_converter.py", "ffmpeg.exe"]
-    missing_files = []
-    
-    for file in required_files:
-        if not os.path.exists(file):
-            missing_files.append(file)
-    
-    if missing_files:
-        print("❌ ОШИБКА: Отсутствуют файлы:")
-        for file in missing_files:
-            print(f"   - {file}")
-        
-        if "ffmpeg.exe" in missing_files:
-            print("\n📥 Скачайте ffmpeg.exe с:")
-            print("   https://github.com/BtbN/FFmpeg-Builds/releases")
-            print("\n   Выберите: ffmpeg-master-latest-win64-gpl.zip")
-            print("   Извлеките ffmpeg.exe в текущую папку")
-        
-        input("\nНажмите Enter для выхода...")
-        return
-    
-    print("✅ Все необходимые файлы найдены")
-    
-    # Очищаем старые сборки
-    print("\n🧹 Очищаю старые сборки...")
-    for folder in ['dist', 'build', '__pycache__']:
-        if os.path.exists(folder):
-            shutil.rmtree(folder)
-            print(f"   ✓ Очищена папка: {folder}")
-    
-    # Команда для сборки БЕЗ иконки
-    cmd = [
-        'pyinstaller',
-        '--onefile',
-        '--windowed',
-        '--noconsole',
-        '--name=VideoConverter',
-        '--add-data=ffmpeg.exe;.',
-        '--clean',
-        'video_converter.py'  # Убрали --icon=icon.ico
-    ]
-    
-    print("\n⚙ Начинаю сборку...")
-    print(f"\nКоманда:\n{' '.join(cmd)}\n")
-    
-    try:
-        # Запускаем сборку
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
-        
-        if result.returncode == 0:
-            print("✅ Сборка завершена успешно!")
-            
-            # Показываем информацию о созданном файле
-            exe_path = os.path.abspath('dist/VideoConverter.exe')
-            if os.path.exists(exe_path):
-                size = os.path.getsize(exe_path) / 1024 / 1024
-                print(f"\n📁 EXE файл: {exe_path}")
-                print(f"📦 Размер: {size:.1f} MB")
-                print(f"✨ Функции: Темная тема + Реальный прогресс")
-            else:
-                print("⚠ Файл не создан, проверьте папку build/")
-                
-        else:
-            print("❌ Ошибка при сборке!")
-            if result.stderr:
-                print(f"\nДетали ошибки:\n{result.stderr}")
-            
-    except FileNotFoundError:
-        print("❌ PyInstaller не найден!")
-        print("\nУстановите PyInstaller:")
-        print("   pip install pyinstaller")
-    except Exception as e:
-        print(f"❌ Неожиданная ошибка: {e}")
-    
-    print("\n" + "=" * 60)
-    input("Нажмите Enter для выхода...")
-
-if __name__ == "__main__":
-    build_exe()
+base = Path(__file__).resolve().parent
+os.chdir(base)
+if os.name != "nt":
+    raise SystemExit("Запустите сборку на Windows x64")
+from fetch import prepare, URL
+try:
+    prepare(base)
+except Exception as exc:
+    raise SystemExit(f"Ошибка загрузки: {exc}\nСкачайте {URL} и скопируйте ffmpeg.exe и ffprobe.exe из bin в {base / 'ffmpeg'}")
+args = []
+for name in ("ffmpeg.exe","ffprobe.exe"):
+    path = base/"ffmpeg"/name
+    if not path.is_file():
+        raise SystemExit(f"Добавьте {path} из папки bin сборки FFmpeg Essentials")
+    args.extend(["--add-binary",f"{path};ffmpeg"])
+python = sys.executable
+subprocess.run([python,"-m","unittest","-v","test_engine"],check=True)
+dest = base/"dist"/datetime.now().strftime("%Y%m%d-%H%M%S")
+name = APP_NAME
+subprocess.run([python,"-m","PyInstaller","--clean","--onefile","--windowed",
+    "--icon","converter.ico","--add-data","converter.ico;.",
+    "--noupx","--name",name,"--collect-all","tkinterdnd2","--distpath",str(dest),
+    *args,"video_converter.py"],check=True)
+exe = dest/(name+".exe")
+with tempfile.TemporaryDirectory() as tmp:
+    local = Path(tmp)/exe.name
+    shutil.copyfile(exe,local)
+    result = subprocess.run([str(local),"--self-test"],cwd=tmp,timeout=180)
+    report = Path(tmp)/"result.txt"
+    msg = report.read_text(encoding="utf8") if report.exists() else "Нет отчёта"
+    if result.returncode or msg!="OK":
+        raise SystemExit("Автопроверка не пройдена. "+msg)
+print("SELF-TEST OK", VERSION, exe)
+if not os.environ.get("CI"):
+    os.startfile(str(dest))

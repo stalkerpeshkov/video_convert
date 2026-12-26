@@ -1,667 +1,380 @@
+import webbrowser
 import os
-import sys
-import subprocess
-import tkinter as tk
-from tkinter import filedialog, ttk, messagebox
-import threading
 import json
-import time
+import queue
+import threading
+import tkinter as tk
 from pathlib import Path
+from tkinter import ttk, filedialog, messagebox
+from engine import ROOT, APP_NAME, MODES, Settings, convert, Cancelled
 
-class VideoConverter:
-    def __init__(self):
-        self.window = tk.Tk()
-        self.window.title("Видео конвертер v2.22")
-        self.window.geometry("600x650")
-        
-        # Настройки
-        self.settings_file = "converter_settings.json"
-        self.load_settings()
-        
-        # Инициализируем путь к ffmpeg
-        self.ffmpeg_path = None
-        self.current_process = None
-        self.is_converting = False
-        self.total_duration = 0
-        self.converted_duration = 0
-        
-        # Загружаем тему
-        self.setup_theme()
-        self.setup_ui()
-        self.find_ffmpeg()
-    
-    def load_settings(self):
-        """Загружаем настройки из файла"""
-        self.settings = {
-            "theme": "dark",  # По умолчанию темная тема
-            "video_bitrate": "2500",
-            "audio_bitrate": "128",
-            "profile": "main",
-            "output_dir": "converted"
-        }
-        
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except ImportError:
+    TkinterDnD = None
+
+CONFIG = Path(os.getenv("LOCALAPPDATA",Path.home()))/"LTP"/"converter.json"
+
+
+def worker(jobs, folder, stop, events):
+    for key,src,cfg in jobs:
+        if stop.is_set():
+            break
+        def report(*data):
+            events.put(("progress",key,data))
         try:
-            if os.path.exists(self.settings_file):
-                with open(self.settings_file, 'r', encoding='utf-8') as f:
-                    loaded_settings = json.load(f)
-                    self.settings.update(loaded_settings)
-        except:
+            out,method,before,after = convert(src,folder or src.parent/"converted",cfg,stop,report)
+            events.put(("done",key,(out,method,before,after)))
+        except Cancelled:
+            events.put(("cancel",key,None))
+            break
+        except Exception as exc:
+            events.put(("error",key,str(exc)))
+    events.put(("end",None,None))
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_NAME)
+        if os.name == "nt":
+            root.iconbitmap(default=str(ROOT/"converter.ico"))
+        root.minsize(810,590)
+        root.geometry("930x660")
+        root.protocol("WM_DELETE_WINDOW",self.close)
+        self.busy = self.closing = False
+        self.events = queue.Queue()
+        self.stop = threading.Event()
+        self.paths, self.outputs, self.errors = {}, {}, {}
+        try:
+            prefs = json.loads(CONFIG.read_text(encoding="utf8"))
+            if not isinstance(prefs,dict):
+                prefs = {}
+        except (OSError,ValueError):
+            prefs = {}
+        self.dark = prefs.get("dark",True)
+        self.cfg = MODES[3]
+        self.fixed = {}
+        self.custom = Settings()
+        try:
+            self.custom = self.validate(*prefs.get("custom",[]))
+        except (ValueError,TypeError):
             pass
-    
-    def save_settings(self):
-        """Сохраняем настройки в файл"""
+        self.folder = None
+        self.style = ttk.Style(root)
+        self.style.theme_use("clam")
+        self.theme(False)
+        body = ttk.Frame(root,padding=22)
+        body.pack(fill="both",expand=True)
+        def row():
+            widget = ttk.Frame(body)
+            widget.pack(fill="x",pady=5)
+            return widget
+        def button(frame,title,cmd,side="left",accent=False):
+            widget = ttk.Button(frame,text=title,command=cmd,style="Accent.TButton" if accent else "TButton")
+            widget.pack(side=side,padx=3)
+            return widget
+        top = row()
+        ttk.Label(top,text=APP_NAME,font=("Segoe UI",19,"bold")).pack(side="left")
+        button(top,"Сменить тему",self.theme,"right")
+        bar = row()
+        self.spec = ttk.Label(bar,style="Muted.TLabel")
+        self.spec.pack(side="left")
+        self.show_cfg()
+        self.controls = [button(bar,"Параметры",self.options,"right")]
+        line = row()
+        self.controls += [button(line,"+  Добавить видео",self.pick),button(line,"Убрать",self.remove),
+                          button(line,"Очистить",lambda:self.remove(True))]
+        self.controls.append(button(line,"Сравнить 4 режима",self.compare))
+        self.open_btn = button(line,"Открыть папку",self.open_folder,"right")
+        holder = ttk.Frame(body)
+        self.tree = ttk.Treeview(holder,columns=("file","state","mode","size"),show="headings",height=7)
+        for col,title,width in zip(self.tree["columns"],["Файл","Статус","Обработка","Размер, МБ"],[245,110,230,155]):
+            self.tree.heading(col,text=title,anchor="w")
+            self.tree.column(col,width=width,minwidth=65)
+        scroll = ttk.Scrollbar(holder,command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        holder.pack(fill="both",expand=True,pady=8)
+        scroll.pack(side="right",fill="y")
+        self.tree.pack(fill="both",expand=True)
+        self.tree.bind("<Double-1>",self.details)
+        self.tree.bind("<Delete>",lambda e:self.remove())
+        if TkinterDnD:
+            self.tree.drop_target_register(DND_FILES)
+            self.tree.dnd_bind("<<Drop>>",lambda e:self.add(root.tk.splitlist(e.data)))
+            self.tree.heading("file",text="Файл  ·  перетащите сюда")
+        line = row()
+        self.where = ttk.Label(line,text="Сохранение в converted рядом с исходником",style="Muted.TLabel")
+        self.controls += [button(line,"Выбрать папку",self.destination,"right"),
+                          button(line,"По умолчанию",lambda:self.destination(True),"right")]
+        self.where.pack(side="left",fill="x",expand=True)
+        self.status = ttk.Label(row(),text="Добавьте файлы для последовательной обработки")
+        self.status.pack(anchor="w")
+        self.progress = ttk.Progressbar(body)
+        self.progress.pack(fill="x",pady=6)
+        line = row()
+        self.start_btn = button(line,"Конвертировать",self.start,"right",True)
+        self.controls.append(self.start_btn)
+        self.cancel = button(line,"Остановить",self.stop.set,"right")
+        self.cancel.state(["disabled"])
+        self.summary = ttk.Label(line,text="MP4  /  H.264 + AAC")
+        self.summary.pack(side="left")
+        footer = row()
+        for title, url, side in (
+            ("Репозиторий на GitHub", "https://github.com/stalkerpeshkov/video_convert", "left"),
+            ("Telegram-канал автора", "https://t.me/blogpeshika", "right"),
+        ):
+            link = ttk.Label(footer, text=title, style="Link.TLabel", cursor="hand2", takefocus=True)
+            link.pack(side=side, padx=3)
+            for event in ("<Button-1>", "<Return>", "<space>"):
+                link.bind(event, lambda e, target=url: self.open_link(target))
+        root.after(80,self.poll)
+
+    def open_link(self, url):
         try:
-            with open(self.settings_file, 'w', encoding='utf-8') as f:
-                json.dump(self.settings, f, indent=2, ensure_ascii=False)
-        except:
+            if webbrowser.open(url, new=2):
+                return
+        except (OSError, webbrowser.Error):
             pass
-    
-    def setup_theme(self):
-        """Настраиваем тему"""
-        if self.settings["theme"] == "dark":
-            self.apply_dark_theme()
-        else:
-            self.apply_light_theme()
-    
-    def apply_dark_theme(self):
-        """Применяем темную тему"""
-        self.window.configure(bg='#2b2b2b')
-        
-        # Стили для темной темы
-        self.style = ttk.Style()
-        
-        # Темная тема для ttk виджетов
-        self.style.theme_use('clam')
-        
-        # Конфигурация стилей
-        self.style.configure('TLabel', background='#2b2b2b', foreground='#ffffff')
-        self.style.configure('TButton', background='#3c3c3c', foreground='#ffffff')
-        self.style.configure('TFrame', background='#2b2b2b')
-        self.style.configure('TLabelframe', background='#2b2b2b', foreground='#ffffff')
-        self.style.configure('TLabelframe.Label', background='#2b2b2b', foreground='#ffffff')
-        self.style.configure('TRadiobutton', background='#2b2b2b', foreground='#ffffff')
-        self.style.configure('TEntry', fieldbackground='#3c3c3c', foreground='#ffffff')
-        self.style.configure('TProgressbar', background='#4CAF50', troughcolor='#3c3c3c')
-        self.style.configure('Listbox', background='#3c3c3c', foreground='#ffffff')
-        
-        # Стиль для кнопок темы
-        self.style.configure('Theme.TButton', background='#4CAF50', foreground='#ffffff')
-    
-    def apply_light_theme(self):
-        """Применяем светлую тему"""
-        self.window.configure(bg='#f0f0f0')
-        
-        # Стили для светлой темы
-        self.style = ttk.Style()
-        self.style.theme_use('clam')
-        
-        # Конфигурация стилей
-        self.style.configure('TLabel', background='#f0f0f0', foreground='#000000')
-        self.style.configure('TButton', background='#e0e0e0', foreground='#000000')
-        self.style.configure('TFrame', background='#f0f0f0')
-        self.style.configure('TLabelframe', background='#f0f0f0', foreground='#000000')
-        self.style.configure('TLabelframe.Label', background='#f0f0f0', foreground='#000000')
-        self.style.configure('TRadiobutton', background='#f0f0f0', foreground='#000000')
-        self.style.configure('TEntry', fieldbackground='#ffffff', foreground='#000000')
-        self.style.configure('TProgressbar', background='#4CAF50', troughcolor='#e0e0e0')
-        self.style.configure('Listbox', background='#ffffff', foreground='#000000')
-        
-        # Стиль для кнопок темы
-        self.style.configure('Theme.TButton', background='#4CAF50', foreground='#ffffff')
-    
-    def toggle_theme(self):
-        """Переключает тему"""
-        if self.settings["theme"] == "dark":
-            self.settings["theme"] = "light"
-        else:
-            self.settings["theme"] = "dark"
-        
-        self.save_settings()
-        self.setup_theme()
-        
-        # Перезагружаем UI
-        for widget in self.window.winfo_children():
-            widget.destroy()
-        
-        self.setup_ui()
-    
-    def find_ffmpeg(self):
-        """Ищем ffmpeg в доступных местах"""
-        try:
-            # Список мест где может быть ffmpeg
-            possible_locations = []
-            
-            # 1. Проверяем в папке с программой (для EXE)
-            if getattr(sys, 'frozen', False):
-                # Режим EXE - ищем в папке с программой
-                exe_dir = os.path.dirname(sys.executable)
-                possible_locations.append(os.path.join(exe_dir, 'ffmpeg.exe'))
-                
-                # 2. Проверяем во временной папке PyInstaller
+        messagebox.showwarning("Не удалось открыть браузер", url, parent=self.root)
+
+    def theme(self,toggle=True):
+        if toggle:
+            self.dark = not self.dark
+        bg,card,fg,muted = (("#141b26","#202c3b","#f1f5fb","#b1c1d5") if self.dark else
+                            ("#f2f5fa","#ffffff","#14253c","#425671"))
+        s = self.style
+        s.configure(".",background=bg,foreground=fg,font=("Segoe UI",10),borderwidth=0)
+        s.configure("Muted.TLabel",foreground=muted)
+        s.configure("TButton",background=card,padding=(12,9))
+        s.configure("Accent.TButton",background="#1460cb",foreground="white")
+        s.map("TButton",background=[("active","#205fae")],foreground=[("disabled","#8494a8"),("active","white")])
+        s.configure("Treeview",background=card,fieldbackground=card,rowheight=34)
+        s.map("Treeview",background=[("selected","#215ba4")],foreground=[("selected","white")])
+        s.configure("Treeview.Heading",background=bg,foreground=muted,padding=7)
+        s.configure("Horizontal.TProgressbar",background="#249f99",troughcolor=card)
+        s.configure("Link.TLabel", background=bg, foreground="#94c7ff" if self.dark else "#1556ac",
+                    font=("Segoe UI", 10, "underline"), padding=(0,4))
+        s.map("Link.TLabel", background=[("focus","#205fae")], foreground=[("focus","white")])
+        self.root.configure(bg=bg)
+
+    @staticmethod
+    def validate(v,a,p):
+        if p not in ("main","baseline") or not 100<=int(v)<=50000 or not 32<=int(a)<=320:
+            raise ValueError
+        return Settings(int(v),int(a),p)
+
+    def show_cfg(self):
+        c = self.cfg
+        if c.compatible:
+            self.spec.config(text=f"До {1080 if c.full_hd else 720}p · {'Авто (NVENC / CPU)' if c.gpu else 'CPU'}  |  30 FPS · H.264 Main · AAC")
+            return
+        self.spec.config(text=f"{'Авто · исходное разрешение' if c==Settings() else 'Свой профиль'}   ·   H.264 {c.profile.title()}  ≤ {c.video} Кбит/с   |   AAC  ≤ {c.audio} Кбит/с")
+
+    def options(self):
+        win = tk.Toplevel(self.root)
+        win.title("Параметры")
+        win.transient(self.root)
+        win.grab_set()
+        box = ttk.Frame(win,padding=18)
+        box.pack()
+        c = self.custom
+        fields = [tk.StringVar(value=x) for x in (c.video,c.audio,c.profile)]
+        for i,name in enumerate(["Видео, Кбит/с","Звук, Кбит/с","Профиль H.264"]):
+            ttk.Label(box,text=name).grid(row=i,column=0,pady=6,sticky="w")
+            w = tk.Entry(box,textvariable=fields[i]) if i<2 else tk.OptionMenu(box,fields[i],"main","baseline")
+            w.grid(row=i,column=1)
+        def save(custom):
+            if custom:
                 try:
-                    base_path = sys._MEIPASS
-                    possible_locations.append(os.path.join(base_path, 'ffmpeg.exe'))
-                except:
-                    pass
-            else:
-                # Режим разработки - ищем рядом со скриптом
-                script_dir = os.path.dirname(os.path.abspath(__file__))
-                possible_locations.append(os.path.join(script_dir, 'ffmpeg.exe'))
-            
-            # 3. Проверяем в PATH
-            possible_locations.append('ffmpeg')
-            
-            # Пробуем все варианты
-            for location in possible_locations:
-                if self.try_ffmpeg(location):
-                    self.ffmpeg_path = location
-                    return True
-            
-            # Если ничего не нашли
-            raise Exception("FFmpeg не найден ни в одной из возможных локаций")
-            
-        except Exception as e:
-            messagebox.showerror(
-                "Ошибка", 
-                f"Не удалось найти FFmpeg:\n\n{str(e)}\n\n"
-                "Убедитесь что ffmpeg.exe находится в той же папке что и программа."
-            )
-            sys.exit(1)
-    
-    def try_ffmpeg(self, path):
-        """Пробуем запустить ffmpeg"""
-        try:
-            # Создаем startupinfo чтобы скрыть консоль
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            
-            # Пробуем получить версию
-            result = subprocess.run(
-                [path, '-version'],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                startupinfo=startupinfo,
-                timeout=2
-            )
-            
-            return result.returncode == 0
-            
-        except:
-            return False
-    
-    def validate_numeric(self, P):
-        """Валидация ввода - только цифры"""
-        if P == "" or P.isdigit():
-            return True
-        return False
-    
-    def get_video_duration(self, input_file):
-        """Получаем длительность видео в секундах"""
-        try:
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            
-            cmd = [
-                self.ffmpeg_path,
-                '-i', input_file,
-                '-f', 'null',
-                '-'
-            ]
-            
-            process = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                startupinfo=startupinfo,
-                encoding='utf-8',
-                errors='ignore'
-            )
-            
-            # Ищем длительность в выводе
-            for line in process.stderr.split('\n'):
-                if 'Duration:' in line:
-                    time_str = line.split('Duration:')[1].split(',')[0].strip()
-                    hours, minutes, seconds = time_str.split(':')
-                    seconds = float(seconds)
-                    minutes = int(minutes)
-                    hours = int(hours)
-                    
-                    total_seconds = hours * 3600 + minutes * 60 + seconds
-                    return total_seconds
-            
-            return 0
-            
-        except:
-            return 0
-    
-    def parse_progress(self, line):
-        """Парсим прогресс из строки FFmpeg"""
-        if 'time=' in line:
-            try:
-                time_str = line.split('time=')[1].split(' ')[0]
-                hours, minutes, seconds = time_str.split(':')
-                seconds = float(seconds)
-                minutes = int(minutes)
-                hours = int(hours)
-                
-                current_seconds = hours * 3600 + minutes * 60 + seconds
-                return current_seconds
-            except:
-                pass
-        return None
-    
-    def convert_video_with_progress(self, input_file, output_file, progress_callback):
-        """Конвертирует видео с отслеживанием прогресса"""
-        # Получаем значения и форматируем для FFmpeg
-        video_value = self.video_bitrate.get().strip()
-        audio_value = self.audio_bitrate.get().strip()
-        
-        # Проверяем что значения не пустые
-        if not video_value:
-            video_value = "2500"
-        if not audio_value:
-            audio_value = "128"
-        
-        # Добавляем "k" если его нет
-        video_bitrate = video_value if video_value.endswith('k') else f"{video_value}k"
-        audio_bitrate = audio_value if audio_value.endswith('k') else f"{audio_value}k"
-        
-        profile = self.profile_var.get()
-        
-        # Команда ffmpeg с прогрессом
-        cmd = [
-            self.ffmpeg_path,
-            '-i', input_file,
-            '-c:v', 'libx264',
-            '-preset', 'medium',
-            '-profile:v', profile,
-            '-b:v', video_bitrate,
-            '-maxrate', video_bitrate,
-            '-bufsize', '5000k',
-            '-c:a', 'aac',
-            '-b:a', audio_bitrate,
-            '-movflags', '+faststart',
-            '-progress', 'pipe:1',  # Вывод прогресса
-            '-loglevel', 'info',    # Подробный лог
-            '-y',
-            output_file
-        ]
-        
-        try:
-            # Скрываем консольное окно
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            
-            # Запускаем процесс
-            self.current_process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,  # Объединяем stdout и stderr
-                stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                startupinfo=startupinfo,
-                encoding='utf-8',
-                errors='ignore',
-                bufsize=1,
-                universal_newlines=True
-            )
-            
-            # Читаем вывод построчно для отслеживания прогресса
-            for line in iter(self.current_process.stdout.readline, ''):
-                if progress_callback:
-                    current_time = self.parse_progress(line)
-                    if current_time is not None:
-                        progress_callback(current_time)
-            
-            # Ждем завершения процесса
-            self.current_process.wait()
-            
-            if self.current_process.returncode == 0:
-                return True, output_file
-            else:
-                return False, "FFmpeg завершился с ошибкой"
-                
-        except Exception as e:
-            return False, f"Исключение: {str(e)}"
-        finally:
-            self.current_process = None
-    
-    def setup_ui(self):
-        # Заголовок
-        title_frame = ttk.Frame(self.window)
-        title_frame.pack(pady=10, padx=20, fill='x')
-        
-        title = ttk.Label(title_frame, 
-                         text="🎬 Видео конвертер для работяг", 
-                         font=('Arial', 16, 'bold'))
-        title.pack(side='left')
-        
-        # Кнопка переключения темы
-        theme_text = "🌙" if self.settings["theme"] == "dark" else "☀️"
-        self.theme_btn = ttk.Button(title_frame, text=theme_text, 
-                                   command=self.toggle_theme,
-                                   width=3, style='Theme.TButton')
-        self.theme_btn.pack(side='right')
-        
-        # Фрейм для выбора файлов
-        frame_files = ttk.LabelFrame(self.window, text="Выбор файлов")
-        frame_files.pack(pady=10, padx=20, fill='x')
-        
-        self.btn_select = ttk.Button(frame_files, 
-                                    text="📁 Выбрать файлы", 
-                                    command=self.select_files)
-        self.btn_select.pack(pady=10, padx=10, fill='x')
-        
-        self.file_list = tk.Listbox(frame_files, height=5)
-        self.file_list.pack(pady=5, padx=10, fill='x')
-        
-        # Фрейм настроек
-        frame_settings = ttk.LabelFrame(self.window, text="Настройки кодирования")
-        frame_settings.pack(pady=10, padx=20, fill='x')
-        
-        # Профиль кодирования
-        profile_frame = ttk.Frame(frame_settings)
-        profile_frame.pack(pady=5, padx=10, fill='x')
-        
-        ttk.Label(profile_frame, text="Профиль H.264:").pack(side='left')
-        
-        self.profile_var = tk.StringVar(value=self.settings["profile"])
-        profile_radio_frame = ttk.Frame(profile_frame)
-        profile_radio_frame.pack(side='left', padx=10)
-        
-        ttk.Radiobutton(profile_radio_frame, text="Main", 
-                       variable=self.profile_var, value="main").pack(side='left', padx=5)
-        ttk.Radiobutton(profile_radio_frame, text="Baseline", 
-                       variable=self.profile_var, value="baseline").pack(side='left', padx=5)
-        
-        # Качество видео
-        video_frame = ttk.Frame(frame_settings)
-        video_frame.pack(pady=5, padx=10, fill='x')
-        
-        ttk.Label(video_frame, text="Битрейт видео:").pack(side='left')
-        
-        # Валидация для цифрового ввода
-        vcmd = (self.window.register(self.validate_numeric), '%P')
-        
-        self.video_bitrate = ttk.Entry(video_frame, width=10, validate='key', validatecommand=vcmd)
-        self.video_bitrate.insert(0, self.settings["video_bitrate"])
-        self.video_bitrate.pack(side='left', padx=5)
-        ttk.Label(video_frame, text="kbps").pack(side='left')
-        
-        # Качество аудио
-        audio_frame = ttk.Frame(frame_settings)
-        audio_frame.pack(pady=5, padx=10, fill='x')
-        
-        ttk.Label(audio_frame, text="Битрейт аудио:").pack(side='left')
-        self.audio_bitrate = ttk.Entry(audio_frame, width=10, validate='key', validatecommand=vcmd)
-        self.audio_bitrate.insert(0, self.settings["audio_bitrate"])
-        self.audio_bitrate.pack(side='left', padx=5)
-        ttk.Label(audio_frame, text="kbps").pack(side='left')
-        
-        # Прогресс
-        progress_frame = ttk.LabelFrame(self.window, text="Прогресс")
-        progress_frame.pack(pady=10, padx=20, fill='x')
-        
-        # Прогресс бар
-        self.progress = ttk.Progressbar(progress_frame, mode='determinate', length=400)
-        self.progress.pack(pady=10, padx=10, fill='x')
-        
-        # Информация о прогрессе
-        self.progress_info = ttk.Label(progress_frame, text="Ожидание...")
-        self.progress_info.pack(pady=5)
-        
-        # Время
-        self.time_label = ttk.Label(progress_frame, text="")
-        self.time_label.pack(pady=5)
-        
-        # Кнопка конвертации
-        self.btn_convert = ttk.Button(self.window, 
-                                     text="⚡ Конвертировать", 
-                                     command=self.start_conversion)
-        self.btn_convert.pack(pady=10)
-        
-        # Кнопка отмены
-        self.btn_cancel = ttk.Button(self.window, 
-                                    text="❌ Отмена", 
-                                    command=self.cancel_conversion,
-                                    state='disabled')
-        self.btn_cancel.pack(pady=5)
-        
-        # Статус
-        self.status_label = ttk.Label(self.window, text="Готов к работе", 
-                                     font=('Arial', 10, 'italic'))
-        self.status_label.pack(pady=5)
-        
-        # Версия FFmpeg
-        self.version_label = ttk.Label(self.window, text="", font=('Arial', 8))
-        self.version_label.pack(pady=5)
-        
-        # Показываем версию ffmpeg
-        self.show_ffmpeg_version()
-    
-    def show_ffmpeg_version(self):
-        """Показываем версию FFmpeg"""
-        try:
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            
-            result = subprocess.run(
-                [self.ffmpeg_path, '-version'],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                startupinfo=startupinfo,
-                encoding='utf-8',
-                errors='ignore'
-            )
-            
-            if result.returncode == 0:
-                # Берем первую строку вывода
-                first_line = result.stdout.split('\n')[0]
-                self.version_label.config(text=f"FFmpeg: {first_line[:50]}...")
-                
-        except:
-            pass
-    
-    def select_files(self):
-        files = filedialog.askopenfilenames(
-            title="Выберите видео файлы",
-            filetypes=[
-                ("Видео файлы", "*.mp4 *.avi *.mov *.mkv *.wmv *.flv *.webm *.mpg *.mpeg *.3gp"),
-                ("Все файлы", "*.*")
-            ]
-        )
-        
-        if files:
-            self.file_list.delete(0, tk.END)
-            for file in files:
-                self.file_list.insert(tk.END, os.path.basename(file))
-            self.files_to_convert = list(files)
-            self.update_status(f"Выбрано файлов: {len(files)}")
-    
-    def update_progress(self, current_time):
-        """Обновляет прогресс бар"""
-        if self.total_duration > 0:
-            progress_percent = (current_time / self.total_duration) * 100
-            self.progress['value'] = progress_percent
-            
-            # Оставшееся время
-            if current_time > 0:
-                elapsed_time = time.time() - self.start_time
-                speed = current_time / elapsed_time if elapsed_time > 0 else 0
-                remaining_time = (self.total_duration - current_time) / speed if speed > 0 else 0
-                
-                # Форматируем время
-                current_str = self.format_time(current_time)
-                total_str = self.format_time(self.total_duration)
-                remaining_str = self.format_time(remaining_time)
-                
-                self.progress_info.config(text=f"{progress_percent:.1f}% ({current_str} / {total_str})")
-                self.time_label.config(text=f"Осталось: {remaining_str}")
-            
-            self.window.update_idletasks()
-    
-    def format_time(self, seconds):
-        """Форматирует время в ЧЧ:ММ:СС"""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        
-        if hours > 0:
-            return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-        else:
-            return f"{minutes:02d}:{secs:02d}"
-    
-    def start_conversion(self):
-        """Запускает конвертацию в отдельном потоке"""
-        if not hasattr(self, 'files_to_convert') or not self.files_to_convert:
-            messagebox.showwarning("Внимание", "Сначала выберите файлы для конвертации!")
-            return
-        
-        # Сохраняем настройки
-        self.settings.update({
-            "video_bitrate": self.video_bitrate.get().strip(),
-            "audio_bitrate": self.audio_bitrate.get().strip(),
-            "profile": self.profile_var.get()
-        })
-        self.save_settings()
-        
-        # Проверяем корректность введенных значений
-        try:
-            video_val = self.video_bitrate.get().strip()
-            audio_val = self.audio_bitrate.get().strip()
-            
-            if not video_val or int(video_val) <= 0:
-                messagebox.showerror("Ошибка", "Введите корректный битрейт видео (> 0)")
-                return
-                
-            if not audio_val or int(audio_val) <= 0:
-                messagebox.showerror("Ошибка", "Введите корректный битрейт аудио (> 0)")
-                return
-                
-        except ValueError:
-            messagebox.showerror("Ошибка", "Битрейт должен быть числом!")
-            return
-        
-        # Блокируем кнопки во время конвертации
-        self.btn_select.config(state='disabled')
-        self.btn_convert.config(state='disabled')
-        self.btn_cancel.config(state='normal')
-        self.is_converting = True
-        
-        self.progress['value'] = 0
-        self.progress_info.config(text="Подготовка...")
-        self.time_label.config(text="")
-        
-        # Запускаем в отдельном потоке
-        thread = threading.Thread(target=self.convert_all)
-        thread.daemon = True
-        thread.start()
-    
-    def cancel_conversion(self):
-        """Отменяет конвертацию"""
-        if self.current_process and self.is_converting:
-            self.current_process.terminate()
-            self.is_converting = False
-            self.update_status("Конвертация отменена")
-    
-    def convert_all(self):
-        """Конвертирует все выбранные файлы"""
-        total_files = len(self.files_to_convert)
-        success_count = 0
-        errors = []
-        
-        for file_idx, input_file in enumerate(self.files_to_convert, 1):
-            if not self.is_converting:
-                break
-                
-            filename = os.path.basename(input_file)
-            self.window.after(0, lambda f=filename, idx=file_idx, tot=total_files: 
-                            self.update_status(f"Файл {idx}/{tot}: {f}"))
-            
-            # Создаем выходную папку
-            output_dir = os.path.join(os.path.dirname(input_file), self.settings["output_dir"])
-            os.makedirs(output_dir, exist_ok=True)
-            
-            output_file = os.path.join(output_dir, f"{os.path.splitext(filename)[0]}.mp4")
-            
-            # Получаем длительность видео
-            self.total_duration = self.get_video_duration(input_file)
-            self.converted_duration = 0
-            self.start_time = time.time()
-            
-            if self.total_duration > 0:
-                self.window.after(0, lambda: self.progress_info.config(text="0%"))
-            
-            # Функция обратного вызова для обновления прогресса
-            def progress_callback(current_time):
-                self.window.after(0, lambda: self.update_progress(current_time))
-            
-            # Конвертируем с отслеживанием прогресса
-            success, result = self.convert_video_with_progress(
-                input_file, output_file, progress_callback
-            )
-            
-            if success:
-                success_count += 1
-                self.progress['value'] = 100
-                self.progress_info.config(text="100% - Завершено")
-                self.time_label.config(text="")
-            else:
-                errors.append(f"{filename}: {result}")
-            
-            # Сбрасываем прогресс
-            self.window.after(0, lambda: self.progress.configure(value=0))
-        
-        # Восстанавливаем интерфейс
-        self.window.after(0, self.restore_ui)
-        
-        # Показываем результаты
-        self.window.after(0, lambda: 
-                         self.update_status(f"Готово! Успешно: {success_count}/{total_files}"))
-        
-        if errors:
-            error_text = "\n\n".join(errors[:3])
-            if len(errors) > 3:
-                error_text += f"\n\n...и еще {len(errors) - 3} ошибок"
-            
-            self.window.after(0, lambda: 
-                            messagebox.showerror("Ошибки конвертации", 
-                                               f"Были ошибки:\n\n{error_text}"))
-        elif success_count > 0:
-            self.window.after(0, lambda: 
-                            messagebox.showinfo("Готово", 
-                                              f"Конвертация завершена успешно!\n\n"
-                                              f"Успешно: {success_count}/{total_files}\n"
-                                              f"Файлы сохранены в папке '{self.settings['output_dir']}'"))
-    
-    def restore_ui(self):
-        """Восстанавливает UI после конвертации"""
-        self.btn_select.config(state='normal')
-        self.btn_convert.config(state='normal')
-        self.btn_cancel.config(state='disabled')
-        self.is_converting = False
-        self.current_process = None
-        
-        self.progress_info.config(text="Ожидание...")
-        self.time_label.config(text="")
-    
-    def update_status(self, message):
-        """Обновляет статус в UI"""
-        self.status_label.config(text=message)
-    
-    def run(self):
-        self.window.mainloop()
+                    self.custom = self.validate(*(x.get() for x in fields))
+                except ValueError:
+                    messagebox.showerror("Проверьте значения","Видео 100–50000, звук 32–320 Кбит/с",parent=win)
+                    return
+            self.cfg = self.custom if custom else Settings()
+            self.show_cfg()
+            win.destroy()
+        ttk.Button(box,text="Авто · как в исходнике",command=lambda:save(False)).grid(row=3,column=0)
+        ttk.Button(box,text="Применить свои",command=lambda:save(True)).grid(row=3,column=1)
 
-if __name__ == "__main__":
-    app = VideoConverter()
-    app.run()
+        def compatibility(mode):
+            self.cfg = mode
+            self.show_cfg()
+            win.destroy()
+
+        ttk.Label(box,text="Фиксированные режимы · 30 FPS · H.264 Main + AAC").grid(
+            row=4,column=0,columnspan=2,pady=(16,6))
+        for i, mode in enumerate(MODES):
+            ttk.Button(box,text=mode.tag,command=lambda m=mode:compatibility(m)).grid(
+                row=5+i//2,column=i%2,padx=3,pady=3,sticky="ew")
+
+    def compare(self):
+        if self.busy:
+            return
+        if any(k not in self.outputs for k in self.paths):
+            messagebox.showinfo("Сравнение","Завершите или очистите очередь. Затем выберите один исходник для сравнения.")
+            return
+        name = filedialog.askopenfilename(title="Выберите исходное видео для четырёх режимов")
+        if not name:
+            return
+        for mode in MODES:
+            key = self.tree.insert("","end",values=(mode.tag+" · "+Path(name).name,"В очереди","",""))
+            self.paths[key] = Path(name)
+            self.fixed[key] = mode
+        self.status.config(text="Четыре отдельных задания · нажмите «Конвертировать»")
+
+    def destination(self,reset=False):
+        path = None if reset else filedialog.askdirectory()
+        if path or reset:
+            self.folder = Path(path) if path else None
+            self.where.config(text=path or "Сохранение в converted рядом с исходником")
+
+    def pick(self):
+        self.add(filedialog.askopenfilenames(filetypes=[("Видео","*.mp4 *.mov *.avi *.mkv *.webm *.ts *.wmv *.m4v *.flv"),("Все","*")]))
+
+    def add(self,paths):
+        if self.busy:
+            return
+        for name in paths:
+            p = Path(name)
+            if p.is_file() and p not in self.paths.values():
+                self.paths[self.tree.insert("","end",values=(p.name,"В очереди","",""))]=p
+        self.status.config(text=f"Файлов в списке — {len(self.paths)}")
+
+    def remove(self,all_rows=False):
+        if self.busy:
+            return
+        for k in list(self.paths) if all_rows else self.tree.selection():
+            self.tree.delete(k)
+            self.fixed.pop(k,None)
+            self.paths.pop(k)
+            self.outputs.pop(k,None)
+            self.errors.pop(k,None)
+        self.status.config(text=f"Файлов в списке — {len(self.paths)}")
+        self.progress["value"]=0
+        self.summary.config(text="")
+
+    def details(self,event):
+        k=self.tree.identify_row(event.y)
+        if k in self.errors:
+            messagebox.showerror(self.paths[k].name,self.errors[k])
+        elif k in self.paths:
+            messagebox.showinfo("Файл",str(self.outputs.get(k,self.paths[k])))
+
+    def open_folder(self):
+        k = self.tree.focus()
+        path = self.outputs.get(k) or next(reversed(self.outputs.values()),None)
+        if path:
+            try:
+                os.startfile(str(path.parent))
+            except (AttributeError,OSError) as exc:
+                messagebox.showinfo("Папка",str(path.parent))
+        else:
+            messagebox.showinfo("Папка","Папка будет доступна после сохранения первого результата.")
+
+    def start(self):
+        jobs=[(k,p,self.fixed.get(k,self.cfg)) for k,p in self.paths.items() if k not in self.outputs]
+        if self.busy or not jobs:
+            self.status.config(text="Добавьте новые файлы или уберите готовые из списка и добавьте заново.")
+            return
+        self.busy=True
+        self.stop.clear()
+        self.errors.clear()
+        self.count=len(jobs)
+        self.finished=0
+        for k,_,_ in jobs:
+            self.tree.set(k,"state","В очереди")
+        for w in self.controls:
+            w.state(["disabled"])
+        self.cancel.state(["!disabled"])
+        threading.Thread(target=worker,args=(jobs,self.folder,self.stop,self.events)).start()
+
+    def poll(self):
+        while not self.events.empty():
+            kind,k,data=self.events.get()
+            if kind=="progress":
+                method,pct,detail=data
+                self.tree.see(k)
+                self.tree.set(k,"state",f"{pct:.0f}%" if pct is not None else "В работе")
+                self.tree.set(k,"mode",method)
+                self.progress["value"]=100*(self.finished+(pct or 0)/100)/self.count
+                self.status.config(text=f"Файл {self.finished+1} из {self.count}   ·   {method}   {detail}")
+                self.summary.config(text=f"Общий прогресс  {int(self.progress['value'])}%")
+            elif kind=="end":
+                self.busy=False
+                for w in self.controls:
+                    w.state(["!disabled"])
+                self.cancel.state(["disabled"])
+                self.progress["value"]=100*self.finished/self.count
+                self.status.config(text=("Остановлено" if self.stop.is_set() else "Обработка завершена")+
+                    (" · Двойной щелчок по ошибке покажет причину" if self.errors else ""))
+                self.summary.config(text=f"Готово {self.finished-len(self.errors)} из {self.count}  ·  Ошибок {len(self.errors)}")
+                self.start_btn.config(text="Повторить ошибки" if self.errors and not self.stop.is_set() else "Конвертировать")
+                if self.closing:
+                    return self.close()
+            elif kind=="cancel":
+                self.tree.set(k,"state","Отменено")
+            else:
+                self.finished+=1
+                if kind=="error":
+                    self.errors[k]=data
+                    self.tree.set(k,"state","Ошибка")
+                    self.tree.set(k,"mode","Дважды нажмите для деталей")
+                else:
+                    out,method,b,a=data
+                    self.outputs[k]=out
+                    self.tree.item(k,values=(out.name,"Готово",method,
+                        f"{b/1e6:.1f} → {a/1e6:.1f} ({100*(a/b-1):+.0f}%)"))
+        self.root.after(80,self.poll)
+
+    def close(self):
+        if self.busy:
+            if messagebox.askyesno("Закрыть","Остановить очередь и выйти?"):
+                self.closing=True
+                self.stop.set()
+            return
+        try:
+            CONFIG.parent.mkdir(parents=True,exist_ok=True)
+            c=self.custom
+            CONFIG.write_text(json.dumps(dict(dark=self.dark,custom=[c.video,c.audio,c.profile])),encoding="utf8")
+        except OSError:
+            pass
+        self.root.destroy()
+
+
+if __name__=="__main__":
+    import sys
+    def launch():
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Peshik.VideoConverter.Desktop")
+        root = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
+        app = App(root)
+        if "--self-test" in sys.argv:
+            from engine import tool, run
+            folder = Path.cwd()
+            src = folder/"sample.mov"
+            if not TkinterDnD:
+                raise RuntimeError("Drag and drop unavailable")
+            app.theme()
+            run([tool("ffmpeg"),"-nostdin","-v","error","-f","lavfi","-i",
+                 "testsrc2=size=320x240:rate=24","-t","2","-c:v","mpeg4",str(src)],app.stop,timeout=30)
+            app.add([src])
+            app.start()
+            def check():
+                if app.busy:
+                    root.after(200,check)
+                else:
+                    (folder/"result.txt").write_text("OK" if app.outputs else str(app.errors),encoding="utf8")
+                    root.destroy()
+            check()
+        root.mainloop()
+    if "--self-test" in sys.argv:
+        import traceback
+        try:
+            launch()
+        except Exception:
+            Path("result.txt").write_text(traceback.format_exc(),encoding="utf8")
+            sys.exit(1)
+    else:
+        launch()

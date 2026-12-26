@@ -1,1 +1,2 @@
-pyinstaller==5.13.0
+pyinstaller==6.17.0
+tkinterdnd2==0.4.3
